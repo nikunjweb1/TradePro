@@ -1,20 +1,19 @@
-name: Deploy TradePro
+name: Deploy to Oracle Cloud
 
 on:
   push:
-    branches:
-      - main
+    branches: [ main ]
   workflow_dispatch:
 
 jobs:
   deploy:
     runs-on: ubuntu-latest
     steps:
-      - name: Deploy TradePro via SSH
+      - name: Deploy TradePro on Port 8001
         uses: appleboy/ssh-action@v1.0.3
         with:
-          host: ${{ secrets.SSH_HOST }}
-          username: ${{ secrets.SSH_USERNAME }}
+          host: 129.203.83.110
+          username: ubuntu
           key: ${{ secrets.SSH_KEY }}
           script: |
             set -e
@@ -24,7 +23,7 @@ jobs:
             sudo iptables -C INPUT -p tcp --dport 8001 -j ACCEPT 2>/dev/null || sudo iptables -I INPUT 1 -p tcp --dport 8001 -j ACCEPT
             if command -v ufw >/dev/null 2>&1; then sudo ufw allow 8001/tcp || true; fi
 
-            # 2. Install or upgrade to Node.js 22
+            # 2. Install or upgrade to Node.js 22 (required by Vite 8 / Tailwind v4)
             NODE_MAJOR=$(node -v 2>/dev/null | sed 's/^v//' | cut -d'.' -f1)
             NODE_MAJOR=${NODE_MAJOR:-0}
             if [ "$NODE_MAJOR" -lt 22 ]; then
@@ -40,7 +39,7 @@ jobs:
             echo "=== REPO STRUCTURE ==="
             find ~/TradePro -maxdepth 3 -not -path '*/.*'
 
-            # 4. Auto-find backend entry file
+            # 4. Auto-find backend entry file (server.py, main.py, or app.py)
             ENTRY_FILE=$(find ~/TradePro -maxdepth 4 -name "server.py" | head -n 1)
             if [ -z "$ENTRY_FILE" ]; then
               ENTRY_FILE=$(find ~/TradePro -maxdepth 4 -name "main.py" | head -n 1)
@@ -58,7 +57,7 @@ jobs:
             APP_MODULE=$(basename "$ENTRY_FILE" .py)
             echo "Found entry: $ENTRY_FILE (APP_DIR=$APP_DIR, MODULE=$APP_MODULE)"
 
-            # 5. Install Python dependencies
+            # 5. Install Python dependencies (gunicorn for Flask, uvicorn for FastAPI)
             pip3 install --break-system-packages fastapi uvicorn gunicorn requests
             REQ_FILE=$(find ~/TradePro -maxdepth 4 -name "requirements.txt" | head -n 1)
             if [ -n "$REQ_FILE" ]; then
@@ -66,7 +65,7 @@ jobs:
               pip3 install --break-system-packages -r "$REQ_FILE"
             fi
 
-            # 6. Build React/Vite frontend cleanly
+            # 6. Build React/Vite frontend cleanly (skips strict tsc -b unused-variable failures)
             PKG_FILE=$(find ~/TradePro -maxdepth 4 -name "package.json" -not -path "*/node_modules/*" | head -n 1)
             if [ -n "$PKG_FILE" ]; then
               UI_DIR=$(dirname "$PKG_FILE")
