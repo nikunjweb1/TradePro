@@ -1,38 +1,46 @@
-name: Deploy to Oracle Cloud
+name: Deploy TradePro
 
 on:
   push:
-    branches: [ main ]
+    branches:
+      - main
   workflow_dispatch:
 
 jobs:
   deploy:
     runs-on: ubuntu-latest
     steps:
-      - name: Deploy TradePro on Port 8001
+      - name: Deploy TradePro via SSH
         uses: appleboy/ssh-action@v1.0.3
         with:
-          host: 129.203.83.110
-          username: ubuntu
+          host: ${{ secrets.SSH_HOST }}
+          username: ${{ secrets.SSH_USERNAME }}
           key: ${{ secrets.SSH_KEY }}
           script: |
             set -e
-            sudo apt-get update && sudo apt-get install -y python3-pip git curl psmisc
-            pip3 install fastapi uvicorn requests --break-system-packages
-            sudo iptables -I INPUT 1 -p tcp --dport 8001 -j ACCEPT
+
+            # 1. System packages & firewall
+            sudo apt-get update && sudo apt-get install -y python3-pip git curl psmisc ca-certificates gnupg
+            sudo iptables -C INPUT -p tcp --dport 8001 -j ACCEPT 2>/dev/null || sudo iptables -I INPUT 1 -p tcp --dport 8001 -j ACCEPT
             if command -v ufw >/dev/null 2>&1; then sudo ufw allow 8001/tcp || true; fi
 
-            if ! command -v npm >/dev/null 2>&1; then
-              sudo apt-get install -y nodejs npm
+            # 2. Install or upgrade to Node.js 22
+            NODE_MAJOR=$(node -v 2>/dev/null | sed 's/^v//' | cut -d'.' -f1)
+            NODE_MAJOR=${NODE_MAJOR:-0}
+            if [ "$NODE_MAJOR" -lt 22 ]; then
+              curl -fsSL https://deb.nodesource.com/setup_22.x | sudo -E bash -
+              sudo apt-get install -y nodejs
             fi
+            echo "Using Node $(node -v) and npm $(npm -v)"
 
+            # 3. Clone fresh repository
             rm -rf ~/TradePro
             git clone https://github.com/nikunjweb1/TradePro.git ~/TradePro
 
             echo "=== REPO STRUCTURE ==="
             find ~/TradePro -maxdepth 3 -not -path '*/.*'
 
-            # Auto-find backend entry file (server.py, main.py, or app.py)
+            # 4. Auto-find backend entry file
             ENTRY_FILE=$(find ~/TradePro -maxdepth 4 -name "server.py" | head -n 1)
             if [ -z "$ENTRY_FILE" ]; then
               ENTRY_FILE=$(find ~/TradePro -maxdepth 4 -name "main.py" | head -n 1)
@@ -50,33 +58,45 @@ jobs:
             APP_MODULE=$(basename "$ENTRY_FILE" .py)
             echo "Found entry: $ENTRY_FILE (APP_DIR=$APP_DIR, MODULE=$APP_MODULE)"
 
-            # Install Python requirements if found anywhere in repo
+            # 5. Install Python dependencies
+            pip3 install --break-system-packages fastapi uvicorn gunicorn requests
             REQ_FILE=$(find ~/TradePro -maxdepth 4 -name "requirements.txt" | head -n 1)
             if [ -n "$REQ_FILE" ]; then
               echo "Installing requirements from $REQ_FILE"
-              pip3 install -r "$REQ_FILE" --break-system-packages
+              pip3 install --break-system-packages -r "$REQ_FILE"
             fi
 
-            # Build React/Vite frontend if package.json exists
+            # 6. Build React/Vite frontend cleanly
             PKG_FILE=$(find ~/TradePro -maxdepth 4 -name "package.json" -not -path "*/node_modules/*" | head -n 1)
             if [ -n "$PKG_FILE" ]; then
               UI_DIR=$(dirname "$PKG_FILE")
               echo "Building frontend in $UI_DIR"
               cd "$UI_DIR"
               npm install
-              npm run build
+              npx vite build
             fi
 
+            # 7. Auto-detect Flask vs FastAPI
+            if grep -qi "fastapi" "$ENTRY_FILE"; then
+              EXEC_CMD="/usr/bin/python3 -m uvicorn ${APP_MODULE}:app --host 0.0.0.0 --port 8001"
+            else
+              EXEC_CMD="/usr/bin/python3 -m gunicorn -w 2 -b 0.0.0.0:8001 ${APP_MODULE}:app"
+            fi
+            echo "Selected backend command: $EXEC_CMD"
+
+            # 8. Stop old instance and free port 8001
             sudo systemctl stop tradepro || true
             sudo fuser -k 8001/tcp || true
             sleep 2
 
-            printf "[Unit]\nDescription=TradePro Options Simulator\nAfter=network.target\n\n[Service]\nUser=ubuntu\nWorkingDirectory=$APP_DIR\nExecStart=/usr/bin/python3 -m uvicorn ${APP_MODULE}:app --host 0.0.0.0 --port 8001\nRestart=always\nRestartSec=3\n\n[Install]\nWantedBy=multi-user.target\n" | sudo tee /etc/systemd/system/tradepro.service > /dev/null
+            # 9. Write and restart systemd service
+            printf "[Unit]\nDescription=TradePro Options Simulator\nAfter=network.target\n\n[Service]\nUser=ubuntu\nWorkingDirectory=%s\nEnvironment=\"PATH=/home/ubuntu/.local/bin:/usr/local/bin:/usr/bin:/bin\"\nExecStart=%s\nRestart=always\nRestartSec=3\n\n[Install]\nWantedBy=multi-user.target\n" "$APP_DIR" "$EXEC_CMD" | sudo tee /etc/systemd/system/tradepro.service > /dev/null
 
             sudo systemctl daemon-reload
             sudo systemctl enable tradepro
             sudo systemctl restart tradepro
 
+            # 10. Health check
             echo "=== WAITING FOR SERVER ==="
             for i in $(seq 1 12); do
               if curl -fs http://localhost:8001 >/dev/null; then
@@ -86,6 +106,7 @@ jobs:
               fi
               sleep 2
             done
+
             sudo systemctl status tradepro --no-pager || true
             sudo journalctl -u tradepro -n 40 --no-pager
             exit 1
