@@ -57,15 +57,15 @@ jobs:
             APP_MODULE=$(basename "$ENTRY_FILE" .py)
             echo "Found entry: $ENTRY_FILE (APP_DIR=$APP_DIR, MODULE=$APP_MODULE)"
 
-            # 5. Install Python dependencies (gunicorn for Flask, uvicorn for FastAPI)
-            pip3 install --break-system-packages fastapi uvicorn gunicorn requests
+            # 5. Install Python dependencies (including python-dotenv and pyotp for auto_token.py)
+            pip3 install --break-system-packages fastapi uvicorn gunicorn requests python-dotenv pyotp
             REQ_FILE=$(find ~/TradePro -maxdepth 4 -name "requirements.txt" | head -n 1)
             if [ -n "$REQ_FILE" ]; then
               echo "Installing requirements from $REQ_FILE"
               pip3 install --break-system-packages -r "$REQ_FILE"
             fi
 
-            # 6. Build React/Vite frontend cleanly (skips strict tsc -b unused-variable failures)
+            # 6. Build React/Vite frontend cleanly
             PKG_FILE=$(find ~/TradePro -maxdepth 4 -name "package.json" -not -path "*/node_modules/*" | head -n 1)
             if [ -n "$PKG_FILE" ]; then
               UI_DIR=$(dirname "$PKG_FILE")
