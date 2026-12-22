@@ -1,0 +1,71 @@
+name: Deploy to Oracle Cloud
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Deploy TradePro on Port 8001
+        uses: appleboy/ssh-action@v1.0.3
+        with:
+          host: 129.203.83.110
+          username: ubuntu
+          key: ${{ secrets.SSH_KEY }}
+          script: |
+            sudo apt-get update && sudo apt-get install -y python3-pip git curl psmisc
+            pip3 install fastapi uvicorn requests --break-system-packages
+            sudo iptables -I INPUT 1 -p tcp --dport 8001 -j ACCEPT
+            if command -v ufw >/dev/null 2>&1; then sudo ufw allow 8001/tcp || true; fi
+
+            if ! command -v npm >/dev/null 2>&1; then
+              sudo apt-get install -y nodejs npm
+            fi
+
+            rm -rf ~/TradePro
+            git clone https://github.com/nikunjweb1/TradePro.git ~/TradePro
+
+            APP_DIR=~/TradePro
+            if [ -d ~/TradePro/simulator ] && [ ! -f ~/TradePro/server.py ]; then
+              APP_DIR=~/TradePro/simulator
+            fi
+
+            if [ -f "$APP_DIR/requirements.txt" ]; then
+              pip3 install -r "$APP_DIR/requirements.txt" --break-system-packages
+            fi
+
+            if [ -f "$APP_DIR/frontend/package.json" ]; then
+              cd "$APP_DIR/frontend"
+              npm install
+              npm run build
+            elif [ -f "$APP_DIR/package.json" ]; then
+              cd "$APP_DIR"
+              npm install
+              npm run build
+            fi
+
+            sudo systemctl stop tradepro || true
+            sudo fuser -k 8001/tcp || true
+            sleep 2
+
+            printf "[Unit]\nDescription=TradePro Options Simulator\nAfter=network.target\n\n[Service]\nUser=ubuntu\nWorkingDirectory=$APP_DIR\nExecStart=/usr/bin/python3 -m uvicorn server:app --host 0.0.0.0 --port 8001\nRestart=always\nRestartSec=3\n\n[Install]\nWantedBy=multi-user.target\n" | sudo tee /etc/systemd/system/tradepro.service > /dev/null
+
+            sudo systemctl daemon-reload
+            sudo systemctl enable tradepro
+            sudo systemctl restart tradepro
+
+            echo "=== WAITING FOR SERVER ==="
+            for i in $(seq 1 10); do
+              if curl -fs http://localhost:8001 >/dev/null; then
+                echo "Server is UP!"
+                sudo systemctl status tradepro --no-pager || true
+                exit 0
+              fi
+              sleep 2
+            done
+            sudo systemctl status tradepro --no-pager || true
+            sudo journalctl -u tradepro -n 30 --no-pager
+            exit 1
