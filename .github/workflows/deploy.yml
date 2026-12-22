@@ -23,7 +23,7 @@ jobs:
             sudo iptables -C INPUT -p tcp --dport 8001 -j ACCEPT 2>/dev/null || sudo iptables -I INPUT 1 -p tcp --dport 8001 -j ACCEPT
             if command -v ufw >/dev/null 2>&1; then sudo ufw allow 8001/tcp || true; fi
 
-            # 2. Install or upgrade to Node.js 22 (required by Vite 8 / Tailwind v4)
+            # 2. Install or upgrade to Node.js 22
             NODE_MAJOR=$(node -v 2>/dev/null | sed 's/^v//' | cut -d'.' -f1)
             NODE_MAJOR=${NODE_MAJOR:-0}
             if [ "$NODE_MAJOR" -lt 22 ]; then
@@ -39,7 +39,7 @@ jobs:
             echo "=== REPO STRUCTURE ==="
             find ~/TradePro -maxdepth 3 -not -path '*/.*'
 
-            # 4. Auto-find backend entry file (server.py, main.py, or app.py)
+            # 4. Auto-find backend entry file
             ENTRY_FILE=$(find ~/TradePro -maxdepth 4 -name "server.py" | head -n 1)
             if [ -z "$ENTRY_FILE" ]; then
               ENTRY_FILE=$(find ~/TradePro -maxdepth 4 -name "main.py" | head -n 1)
@@ -57,7 +57,7 @@ jobs:
             APP_MODULE=$(basename "$ENTRY_FILE" .py)
             echo "Found entry: $ENTRY_FILE (APP_DIR=$APP_DIR, MODULE=$APP_MODULE)"
 
-            # 5. Install Python dependencies (including python-dotenv and pyotp for auto_token.py)
+            # 5. Install Python dependencies
             pip3 install --break-system-packages fastapi uvicorn gunicorn requests python-dotenv pyotp
             REQ_FILE=$(find ~/TradePro -maxdepth 4 -name "requirements.txt" | head -n 1)
             if [ -n "$REQ_FILE" ]; then
@@ -66,6 +66,7 @@ jobs:
             fi
 
             # 6. Build React/Vite frontend cleanly
+            UI_DIST=""
             PKG_FILE=$(find ~/TradePro -maxdepth 4 -name "package.json" -not -path "*/node_modules/*" | head -n 1)
             if [ -n "$PKG_FILE" ]; then
               UI_DIR=$(dirname "$PKG_FILE")
@@ -73,13 +74,65 @@ jobs:
               cd "$UI_DIR"
               npm install
               npx vite build
+              UI_DIST="$UI_DIR/dist"
             fi
 
-            # 7. Auto-detect Flask vs FastAPI
+            # 7. Create WSGI wrapper so Flask serves the built React/Vite UI at / and API routes untouched
             if grep -qi "fastapi" "$ENTRY_FILE"; then
               EXEC_CMD="/usr/bin/python3 -m uvicorn ${APP_MODULE}:app --host 0.0.0.0 --port 8001"
             else
-              EXEC_CMD="/usr/bin/python3 -m gunicorn -w 2 -b 0.0.0.0:8001 ${APP_MODULE}:app"
+              cat <<'EOF' > "$APP_DIR/wsgi_entry.py"
+            import mimetypes
+            import os
+            from server import app as backend_app
+
+            mimetypes.add_type("application/javascript", ".js")
+            mimetypes.add_type("text/css", ".css")
+            mimetypes.add_type("image/svg+xml", ".svg")
+
+            DIST_DIR = os.path.abspath(os.environ.get("TRADEPRO_DIST_DIR", "../TradePro-UI/dist"))
+
+            def _serve_file(path, start_response):
+                ctype, _ = mimetypes.guess_type(path)
+                with open(path, "rb") as f:
+                    data = f.read()
+                start_response("200 OK", [
+                    ("Content-Type", ctype or "application/octet-stream"),
+                    ("Content-Length", str(len(data))),
+                ])
+                return [data]
+
+            def app(environ, start_response):
+                req_path = environ.get("PATH_INFO", "/")
+                method = environ.get("REQUEST_METHOD", "GET")
+
+                if req_path.startswith("/api") or req_path.startswith("/apidocs") or req_path.startswith("/flasgger") or method != "GET":
+                    return backend_app(environ, start_response)
+
+                index_file = os.path.join(DIST_DIR, "index.html")
+                if req_path in ("", "/") and os.path.isfile(index_file):
+                    return _serve_file(index_file, start_response)
+
+                rel = req_path.lstrip("/")
+                candidate = os.path.abspath(os.path.join(DIST_DIR, rel))
+                if candidate.startswith(DIST_DIR + os.sep) and os.path.isfile(candidate):
+                    return _serve_file(candidate, start_response)
+
+                status_holder = {}
+                headers_holder = {}
+                def custom_start(status, headers, exc_info=None):
+                    status_holder["status"] = status
+                    headers_holder["headers"] = headers
+                    headers_holder["exc_info"] = exc_info
+
+                body = b"".join(backend_app(environ, custom_start))
+                if status_holder.get("status", "").startswith("404") and os.path.isfile(index_file):
+                    return _serve_file(index_file, start_response)
+
+                start_response(status_holder["status"], headers_holder["headers"], headers_holder["exc_info"])
+                return [body]
+            EOF
+              EXEC_CMD="/usr/bin/python3 -m gunicorn -w 1 --threads 4 -b 0.0.0.0:8001 wsgi_entry:app"
             fi
             echo "Selected backend command: $EXEC_CMD"
 
@@ -89,7 +142,7 @@ jobs:
             sleep 2
 
             # 9. Write and restart systemd service
-            printf "[Unit]\nDescription=TradePro Options Simulator\nAfter=network.target\n\n[Service]\nUser=ubuntu\nWorkingDirectory=%s\nEnvironment=\"PATH=/home/ubuntu/.local/bin:/usr/local/bin:/usr/bin:/bin\"\nExecStart=%s\nRestart=always\nRestartSec=3\n\n[Install]\nWantedBy=multi-user.target\n" "$APP_DIR" "$EXEC_CMD" | sudo tee /etc/systemd/system/tradepro.service > /dev/null
+            printf "[Unit]\nDescription=TradePro Options Simulator\nAfter=network.target\n\n[Service]\nUser=ubuntu\nWorkingDirectory=%s\nEnvironment=\"PATH=/home/ubuntu/.local/bin:/usr/local/bin:/usr/bin:/bin\"\nEnvironment=\"TRADEPRO_DIST_DIR=%s\"\nExecStart=%s\nRestart=always\nRestartSec=3\n\n[Install]\nWantedBy=multi-user.target\n" "$APP_DIR" "$UI_DIST" "$EXEC_CMD" | sudo tee /etc/systemd/system/tradepro.service > /dev/null
 
             sudo systemctl daemon-reload
             sudo systemctl enable tradepro
