@@ -9,12 +9,28 @@ jobs:
   deploy:
     runs-on: ubuntu-latest
     steps:
+      - name: Encode .env secret safely
+        id: env_prep
+        env:
+          RAW_ENV: ${{ secrets.TRADEPRO_ENV }}
+        run: |
+          if [ -n "$RAW_ENV" ]; then
+            B64=$(printf '%s' "$RAW_ENV" | tr -d '\r' | base64 -w 0)
+            echo "::add-mask::$B64"
+            echo "env_b64=$B64" >> "$GITHUB_OUTPUT"
+          else
+            echo "env_b64=" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Deploy TradePro on Port 8001
         uses: appleboy/ssh-action@v1.0.3
+        env:
+          TRADEPRO_ENV_B64: ${{ steps.env_prep.outputs.env_b64 }}
         with:
           host: 129.203.83.110
           username: ubuntu
           key: ${{ secrets.SSH_KEY }}
+          envs: TRADEPRO_ENV_B64
           script: |
             set -e
 
@@ -35,9 +51,6 @@ jobs:
             # 3. Clone fresh repository
             rm -rf ~/TradePro
             git clone https://github.com/nikunjweb1/TradePro.git ~/TradePro
-
-            echo "=== REPO STRUCTURE ==="
-            find ~/TradePro -maxdepth 3 -not -path '*/.*'
 
             # 4. Auto-find backend entry file
             ENTRY_FILE=$(find ~/TradePro -maxdepth 4 -name "server.py" | head -n 1)
@@ -65,7 +78,21 @@ jobs:
               pip3 install --break-system-packages -r "$REQ_FILE"
             fi
 
-            # 6. Build React/Vite frontend cleanly
+            # 6. Write .env from GitHub Secret and generate Fyers token
+            if [ -n "$TRADEPRO_ENV_B64" ]; then
+              printf '%s' "$TRADEPRO_ENV_B64" | base64 -d > /home/ubuntu/.tradepro.env
+              chmod 600 /home/ubuntu/.tradepro.env
+            fi
+            if [ -f /home/ubuntu/.tradepro.env ]; then
+              ln -sf /home/ubuntu/.tradepro.env "$APP_DIR/.env"
+              echo "Linked .env to $APP_DIR/.env"
+              echo "=== RUNNING AUTO TOKEN ==="
+              (cd "$APP_DIR" && /usr/bin/python3 auto_token.py) || echo "WARNING: auto_token.py returned an error"
+            else
+              echo "WARNING: TRADEPRO_ENV secret is empty"
+            fi
+
+            # 7. Build React/Vite frontend cleanly
             UI_DIST=""
             PKG_FILE=$(find ~/TradePro -maxdepth 4 -name "package.json" -not -path "*/node_modules/*" | head -n 1)
             if [ -n "$PKG_FILE" ]; then
@@ -77,7 +104,7 @@ jobs:
               UI_DIST="$UI_DIR/dist"
             fi
 
-            # 7. Create WSGI wrapper so Flask serves the built React/Vite UI at / and API routes untouched
+            # 8. Create WSGI wrapper so Flask serves the built React/Vite UI and API routes
             if grep -qi "fastapi" "$ENTRY_FILE"; then
               EXEC_CMD="/usr/bin/python3 -m uvicorn ${APP_MODULE}:app --host 0.0.0.0 --port 8001"
             else
@@ -136,23 +163,26 @@ jobs:
             fi
             echo "Selected backend command: $EXEC_CMD"
 
-            # 8. Stop old instance and free port 8001
+            # 9. Stop old instance and free port 8001
             sudo systemctl stop tradepro || true
             sudo fuser -k 8001/tcp || true
             sleep 2
 
-            # 9. Write and restart systemd service
+            # 10. Write and restart systemd service
             printf "[Unit]\nDescription=TradePro Options Simulator\nAfter=network.target\n\n[Service]\nUser=ubuntu\nWorkingDirectory=%s\nEnvironment=\"PATH=/home/ubuntu/.local/bin:/usr/local/bin:/usr/bin:/bin\"\nEnvironment=\"TRADEPRO_DIST_DIR=%s\"\nExecStart=%s\nRestart=always\nRestartSec=3\n\n[Install]\nWantedBy=multi-user.target\n" "$APP_DIR" "$UI_DIST" "$EXEC_CMD" | sudo tee /etc/systemd/system/tradepro.service > /dev/null
 
             sudo systemctl daemon-reload
             sudo systemctl enable tradepro
             sudo systemctl restart tradepro
 
-            # 10. Health check
+            # 11. Health check
             echo "=== WAITING FOR SERVER ==="
             for i in $(seq 1 12); do
               if curl -fs http://localhost:8001 >/dev/null; then
                 echo "Server is UP on port 8001!"
+                echo "=== HEALTH CHECK RESPONSE ==="
+                curl -s http://localhost:8001/api/health || true
+                echo ""
                 sudo systemctl status tradepro --no-pager || true
                 exit 0
               fi
